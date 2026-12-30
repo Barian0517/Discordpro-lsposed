@@ -20,6 +20,7 @@ if [ -z "$BUILD_TOOLS_DIR" ] || [ ! -f "$ANDROID_JAR" ]; then
     exit 1
 fi
 
+AAPT2="$BUILD_TOOLS_DIR/aapt2"
 AAPT="$BUILD_TOOLS_DIR/aapt"
 D8="$BUILD_TOOLS_DIR/d8"
 ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
@@ -29,7 +30,7 @@ mkdir -p "$TOOLS_DIR"
 XPOSED_API_JAR="$TOOLS_DIR/api-82.jar"
 if [ ! -f "$XPOSED_API_JAR" ]; then
     echo "[deps] Downloading Xposed API 82..."
-    curl -fsSL "https://repo1.maven.org/maven2/de/robv/android/xposed/api/82/api-82.jar" -o "$XPOSED_API_JAR"
+    curl -fsSL "https://maven.aliyun.com/repository/jcenter/de/robv/android/xposed/api/82/api-82.jar" -o "$XPOSED_API_JAR"
 fi
 
 UBER_SIGNER_JAR="$TOOLS_DIR/uber-apk-signer-1.3.0.jar"
@@ -49,14 +50,26 @@ APK_OUT="$ROOT_DIR/DiscordPro-v${VERSION_NAME}.apk"
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/gen" "$OUT_DIR/obj" "$OUT_DIR/dex" "$OUT_DIR/apk/signed"
 
-echo "[1/5] Packaging resources & assets with aapt ($BUILD_TOOLS_DIR)..."
-"$AAPT" package -f -m \
-    -J "$OUT_DIR/gen" \
-    -M "$MOD_DIR/AndroidManifest.xml" \
-    -S "$MOD_DIR/res" \
-    -A "$MOD_DIR/assets" \
-    -I "$ANDROID_JAR" \
-    -F "$OUT_DIR/apk/unsigned.apk"
+if [ -x "$AAPT2" ]; then
+    echo "[1/5] Packaging resources & assets with aapt2 ($BUILD_TOOLS_DIR)..."
+    "$AAPT2" compile --dir "$MOD_DIR/res" -o "$OUT_DIR/res.zip"
+    "$AAPT2" link \
+        -I "$ANDROID_JAR" \
+        --manifest "$MOD_DIR/AndroidManifest.xml" \
+        -A "$MOD_DIR/assets" \
+        --java "$OUT_DIR/gen" \
+        -o "$OUT_DIR/apk/unsigned.apk" \
+        "$OUT_DIR/res.zip"
+else
+    echo "[1/5] Packaging resources & assets with aapt ($BUILD_TOOLS_DIR)..."
+    "$AAPT" package -f -m \
+        -J "$OUT_DIR/gen" \
+        -M "$MOD_DIR/AndroidManifest.xml" \
+        -S "$MOD_DIR/res" \
+        -A "$MOD_DIR/assets" \
+        -I "$ANDROID_JAR" \
+        -F "$OUT_DIR/apk/unsigned.apk"
+fi
 
 echo "[2/5] Compiling Java sources (target 8)..."
 mapfile -t JAVA_FILES < <(find "$MOD_DIR/src" "$OUT_DIR/gen" -name '*.java')
