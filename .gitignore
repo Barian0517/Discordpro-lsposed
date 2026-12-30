@@ -1,0 +1,23 @@
+# Build outputs & local tooling
+build/
+.ci-tools/
+*.apk
+*.dex
+*.class
+*.jar
+
+# Reverse-engineering & local analysis artifacts (never commit)
+analysis/
+
+# Secrets / signing keys / local dumps
+*.keystore
+*.jks
+*.json
+!module/assets/*.json
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.swp
