@@ -5,6 +5,8 @@ import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
 
+import org.json.JSONObject;
+
 public class ModuleConfig {
     public static final String PREFS_NAME = "discord_mod_prefs";
     public static final String KEY_ANTI_RECALL = "anti_recall";
@@ -14,7 +16,18 @@ public class ModuleConfig {
     public static final String KEY_PUBLIC_MSG_SCAN = "public_msg_scan";
     public static final String KEY_ACCOUNT_SWITCHER = "account_switcher";
     public static final String KEY_DEBUG_LOG = "debug_log";
+    public static final String KEY_TRANSLATE_ENABLED = "translate_enabled";
+    public static final String KEY_TRANSLATE_MODE = "translate_mode";
+    public static final String KEY_TRANSLATE_TARGET_LANG = "translate_target_lang";
+    public static final String KEY_TRANSLATE_PROVIDER = "translate_provider";
     public static final String KEY_LAST_SYNC_AT = "last_sync_at";
+
+    public static final String MODE_MANUAL = "manual";
+    public static final String MODE_AUTO_BILINGUAL = "auto_bilingual";
+    public static final String MODE_AUTO_REPLACE = "auto_replace";
+
+    public static final String PROVIDER_GOOGLE = "google";
+    public static final String PROVIDER_MYMEMORY = "mymemory";
 
     public static final Uri CONFIG_URI = Uri.parse("content://com.antigravity.discordmod.config/settings");
 
@@ -25,6 +38,10 @@ public class ModuleConfig {
     public boolean publicMsgScan = true;
     public boolean accountSwitcher = true;
     public boolean debugLog = true;
+    public boolean translateEnabled = true;
+    public String translateMode = MODE_MANUAL;
+    public String translateTargetLang = "zh-TW";
+    public String translateProvider = PROVIDER_GOOGLE;
 
     public static ModuleConfig loadFromPrefs(Context ctx) {
         ModuleConfig cfg = new ModuleConfig();
@@ -36,6 +53,10 @@ public class ModuleConfig {
         cfg.publicMsgScan = sp.getBoolean(KEY_PUBLIC_MSG_SCAN, true);
         cfg.accountSwitcher = sp.getBoolean(KEY_ACCOUNT_SWITCHER, true);
         cfg.debugLog = sp.getBoolean(KEY_DEBUG_LOG, true);
+        cfg.translateEnabled = sp.getBoolean(KEY_TRANSLATE_ENABLED, true);
+        cfg.translateMode = sp.getString(KEY_TRANSLATE_MODE, MODE_MANUAL);
+        cfg.translateTargetLang = sp.getString(KEY_TRANSLATE_TARGET_LANG, "zh-TW");
+        cfg.translateProvider = sp.getString(KEY_TRANSLATE_PROVIDER, PROVIDER_GOOGLE);
         return cfg;
     }
 
@@ -49,6 +70,10 @@ public class ModuleConfig {
             .putBoolean(KEY_PUBLIC_MSG_SCAN, cfg.publicMsgScan)
             .putBoolean(KEY_ACCOUNT_SWITCHER, cfg.accountSwitcher)
             .putBoolean(KEY_DEBUG_LOG, cfg.debugLog)
+            .putBoolean(KEY_TRANSLATE_ENABLED, cfg.translateEnabled)
+            .putString(KEY_TRANSLATE_MODE, cfg.translateMode != null ? cfg.translateMode : MODE_MANUAL)
+            .putString(KEY_TRANSLATE_TARGET_LANG, cfg.translateTargetLang != null ? cfg.translateTargetLang : "zh-TW")
+            .putString(KEY_TRANSLATE_PROVIDER, cfg.translateProvider != null ? cfg.translateProvider : PROVIDER_GOOGLE)
             .apply();
     }
 
@@ -76,6 +101,10 @@ public class ModuleConfig {
                 cfg.publicMsgScan = getBoolCol(c, KEY_PUBLIC_MSG_SCAN, true);
                 cfg.accountSwitcher = getBoolCol(c, KEY_ACCOUNT_SWITCHER, true);
                 cfg.debugLog = getBoolCol(c, KEY_DEBUG_LOG, true);
+                cfg.translateEnabled = getBoolCol(c, KEY_TRANSLATE_ENABLED, true);
+                cfg.translateMode = getStrCol(c, KEY_TRANSLATE_MODE, MODE_MANUAL);
+                cfg.translateTargetLang = getStrCol(c, KEY_TRANSLATE_TARGET_LANG, "zh-TW");
+                cfg.translateProvider = getStrCol(c, KEY_TRANSLATE_PROVIDER, PROVIDER_GOOGLE);
             }
         } catch (Throwable ignored) {
         } finally {
@@ -91,6 +120,13 @@ public class ModuleConfig {
         return idx >= 0 ? c.getInt(idx) != 0 : defVal;
     }
 
+    private static String getStrCol(Cursor c, String key, String defVal) {
+        int idx = c.getColumnIndex(key);
+        if (idx < 0) return defVal;
+        String val = c.getString(idx);
+        return (val != null && !val.isEmpty()) ? val : defVal;
+    }
+
     public String toJsConfigHeader() {
         return "globalThis.__DC_MOD_CONFIG = {"
             + "antiRecall:" + antiRecall + ","
@@ -99,7 +135,11 @@ public class ModuleConfig {
             + "blockedWarn:" + blockedWarn + ","
             + "publicMsgScan:" + publicMsgScan + ","
             + "accountSwitcher:" + accountSwitcher + ","
-            + "debugLog:" + debugLog
+            + "debugLog:" + debugLog + ","
+            + "translateEnabled:" + translateEnabled + ","
+            + "translateMode:" + JSONObject.quote(translateMode != null ? translateMode : MODE_MANUAL) + ","
+            + "translateTargetLang:" + JSONObject.quote(translateTargetLang != null ? translateTargetLang : "zh-TW") + ","
+            + "translateProvider:" + JSONObject.quote(translateProvider != null ? translateProvider : PROVIDER_GOOGLE)
             + "};\n";
     }
 }

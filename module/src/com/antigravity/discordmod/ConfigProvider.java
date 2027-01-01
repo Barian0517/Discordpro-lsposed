@@ -21,7 +21,11 @@ public class ConfigProvider extends ContentProvider {
             ModuleConfig.KEY_BLOCKED_WARN,
             ModuleConfig.KEY_PUBLIC_MSG_SCAN,
             ModuleConfig.KEY_ACCOUNT_SWITCHER,
-            ModuleConfig.KEY_DEBUG_LOG
+            ModuleConfig.KEY_DEBUG_LOG,
+            ModuleConfig.KEY_TRANSLATE_ENABLED,
+            ModuleConfig.KEY_TRANSLATE_MODE,
+            ModuleConfig.KEY_TRANSLATE_TARGET_LANG,
+            ModuleConfig.KEY_TRANSLATE_PROVIDER
         });
         if (getContext() != null) {
             ModuleConfig cfg = ModuleConfig.loadFromPrefs(getContext());
@@ -32,7 +36,11 @@ public class ConfigProvider extends ContentProvider {
                 cfg.blockedWarn ? 1 : 0,
                 cfg.publicMsgScan ? 1 : 0,
                 cfg.accountSwitcher ? 1 : 0,
-                cfg.debugLog ? 1 : 0
+                cfg.debugLog ? 1 : 0,
+                cfg.translateEnabled ? 1 : 0,
+                cfg.translateMode,
+                cfg.translateTargetLang,
+                cfg.translateProvider
             });
         }
         return cursor;

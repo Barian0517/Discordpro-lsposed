@@ -508,12 +508,13 @@ public class MainActivity extends Activity {
             v -> switchTab(TAB_FEATURES, SUB_UI)
         ));
 
+        int msgCnt = (config.antiRecall ? 1 : 0) + (config.translateEnabled ? 1 : 0);
         page.addView(makeCategoryCard(
-            R.drawable.ic_shield, config.antiRecall ? GREEN_OK : TEXT_SECONDARY,
+            R.drawable.ic_shield, msgCnt > 0 ? GREEN_OK : TEXT_SECONDARY,
             "訊息管理",
-            "攔截訊息撤回與批量刪除事件，保留原始內容與附件並標示狀態。",
-            config.antiRecall ? "防撤回：啟用" : "防撤回：停用",
-            config.antiRecall ? GREEN_OK : TEXT_SECONDARY,
+            "管理訊息防撤回（含離線推播補回）以及多語言即時翻譯、原文與譯文快捷切換。",
+            "已啟用 " + msgCnt + " / 2 項",
+            msgCnt > 0 ? GREEN_OK : TEXT_SECONDARY,
             v -> switchTab(TAB_FEATURES, SUB_MESSAGE)
         ));
 
@@ -568,13 +569,45 @@ public class MainActivity extends Activity {
         } else if (subPage == SUB_MESSAGE) {
             card.addView(makeSwitchRow(
                 "訊息防撤回",
-                "攔截訊息刪除事件（MESSAGE_DELETE / MESSAGE_DELETE_BULK），保留原始文字、圖片與附件，並於訊息列顯示紅色高亮邊框與「已撤回」標記。",
+                "攔截訊息刪除事件（MESSAGE_DELETE / MESSAGE_DELETE_BULK）與離線推播收回，保留原始文字、圖片與附件，並以 (delete) 與淡紅色底塊標記。",
                 config.antiRecall,
                 checked -> {
                     config.antiRecall = checked;
                     ModuleConfig.saveToPrefs(this, config);
                     toastRestart();
                 }
+            ));
+            card.addView(makeDivider());
+            card.addView(makeSwitchRow(
+                "訊息翻譯系統",
+                "支援長按訊息一鍵翻譯，並可於「原文／雙語對照／僅譯文」之間即時切換。",
+                config.translateEnabled,
+                checked -> {
+                    config.translateEnabled = checked;
+                    ModuleConfig.saveToPrefs(this, config);
+                    pushTranslateConfigToDiscord();
+                    renderAll();
+                }
+            ));
+            card.addView(makeDivider());
+            card.addView(makeSelectorRow(
+                "翻譯模式",
+                translateModeLabel(config.translateMode) + " · " + translateModeDesc(config.translateMode),
+                v -> showTranslateModeDialog()
+            ));
+            card.addView(makeDivider());
+            card.addView(makeSelectorRow(
+                "預設目標語言",
+                translateLangLabel(config.translateTargetLang),
+                v -> showTranslateLangDialog()
+            ));
+            card.addView(makeDivider());
+            card.addView(makeSelectorRow(
+                "翻譯引擎",
+                ModuleConfig.PROVIDER_MYMEMORY.equals(config.translateProvider)
+                    ? "MyMemory 翻譯（備援引擎）"
+                    : "Google 翻譯（推薦 · 免費免金鑰）",
+                v -> showTranslateProviderDialog()
             ));
         } else if (subPage == SUB_PROFILE) {
             card.addView(makeSwitchRow(
@@ -1084,6 +1117,163 @@ public class MainActivity extends Activity {
         rightCol.addView(linkRow);
         card.addView(rightCol);
         return card;
+    }
+
+    private LinearLayout makeSelectorRow(String label, String valueDesc, View.OnClickListener onClick) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(12), 0, dp(12));
+        row.setOnClickListener(onClick);
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView tvTitle = new TextView(this);
+        tvTitle.setText(label);
+        tvTitle.setTextSize(15.5f);
+        tvTitle.setTypeface(null, Typeface.BOLD);
+        tvTitle.setTextColor(Color.WHITE);
+        col.addView(tvTitle);
+
+        TextView tvSub = new TextView(this);
+        tvSub.setText(valueDesc);
+        tvSub.setTextSize(12);
+        tvSub.setLineSpacing(dp(2), 1f);
+        tvSub.setTextColor(BLUE_ACCENT);
+        tvSub.setPadding(0, dp(4), 0, 0);
+        col.addView(tvSub);
+
+        row.addView(col);
+
+        ImageView chev = makeVectorIcon(R.drawable.ic_chevron_right, 18, TEXT_SECONDARY);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(18), dp(18));
+        clp.leftMargin = dp(8);
+        chev.setLayoutParams(clp);
+        row.addView(chev);
+        return row;
+    }
+
+    private String translateModeLabel(String mode) {
+        if (ModuleConfig.MODE_AUTO_BILINGUAL.equals(mode)) return "自動雙語對照";
+        if (ModuleConfig.MODE_AUTO_REPLACE.equals(mode)) return "自動替換譯文";
+        return "手動長按翻譯";
+    }
+
+    private String translateModeDesc(String mode) {
+        if (ModuleConfig.MODE_AUTO_BILINGUAL.equals(mode)) return "外語訊息自動於原文下方附加譯文";
+        if (ModuleConfig.MODE_AUTO_REPLACE.equals(mode)) return "外語訊息自動替換為目標語言譯文";
+        return "長按訊息時點擊翻譯，不自動消耗流量";
+    }
+
+    private static final String[][] TRANSLATE_LANGS = new String[][]{
+        {"zh-TW", "繁體中文 (zh-TW)"},
+        {"zh-CN", "簡體中文 (zh-CN)"},
+        {"en", "English (en)"},
+        {"ja", "日本語 (ja)"},
+        {"ko", "한국어 (ko)"},
+        {"fr", "Français (fr)"},
+        {"de", "Deutsch (de)"},
+        {"es", "Español (es)"},
+    };
+
+    private String translateLangLabel(String code) {
+        for (String[] pair : TRANSLATE_LANGS) {
+            if (pair[0].equalsIgnoreCase(code)) return pair[1];
+        }
+        return code != null ? code : "zh-TW";
+    }
+
+    private void showTranslateModeDialog() {
+        final String[] keys = {
+            ModuleConfig.MODE_MANUAL,
+            ModuleConfig.MODE_AUTO_BILINGUAL,
+            ModuleConfig.MODE_AUTO_REPLACE
+        };
+        final String[] labels = {
+            "手動長按翻譯（按需翻譯，不自動請求）",
+            "自動雙語對照（保留原文 + 下方顯示譯文）",
+            "自動替換譯文（直接以譯文顯示，可切回原文）"
+        };
+        int checked = 0;
+        for (int i = 0; i < keys.length; i++) {
+            if (keys[i].equals(config.translateMode)) {
+                checked = i;
+                break;
+            }
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("選擇翻譯模式")
+            .setSingleChoiceItems(labels, checked, (dialog, which) -> {
+                config.translateMode = keys[which];
+                ModuleConfig.saveToPrefs(this, config);
+                pushTranslateConfigToDiscord();
+                renderAll();
+                dialog.dismiss();
+                Toast.makeText(this, "翻譯模式已更新為：" + translateModeLabel(config.translateMode), Toast.LENGTH_SHORT).show();
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    private void showTranslateLangDialog() {
+        final String[] labels = new String[TRANSLATE_LANGS.length];
+        int checked = 0;
+        for (int i = 0; i < TRANSLATE_LANGS.length; i++) {
+            labels[i] = TRANSLATE_LANGS[i][1];
+            if (TRANSLATE_LANGS[i][0].equalsIgnoreCase(config.translateTargetLang)) {
+                checked = i;
+            }
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("選擇預設目標語言")
+            .setSingleChoiceItems(labels, checked, (dialog, which) -> {
+                config.translateTargetLang = TRANSLATE_LANGS[which][0];
+                ModuleConfig.saveToPrefs(this, config);
+                pushTranslateConfigToDiscord();
+                renderAll();
+                dialog.dismiss();
+                Toast.makeText(this, "目標語言已設為：" + TRANSLATE_LANGS[which][1], Toast.LENGTH_SHORT).show();
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    private void showTranslateProviderDialog() {
+        final String[] keys = {ModuleConfig.PROVIDER_GOOGLE, ModuleConfig.PROVIDER_MYMEMORY};
+        final String[] labels = {
+            "Google 翻譯（推薦 · 速度快、免費免金鑰）",
+            "MyMemory 翻譯（備援引擎）"
+        };
+        int checked = ModuleConfig.PROVIDER_MYMEMORY.equals(config.translateProvider) ? 1 : 0;
+        new AlertDialog.Builder(this)
+            .setTitle("選擇翻譯引擎")
+            .setSingleChoiceItems(labels, checked, (dialog, which) -> {
+                config.translateProvider = keys[which];
+                ModuleConfig.saveToPrefs(this, config);
+                pushTranslateConfigToDiscord();
+                renderAll();
+                dialog.dismiss();
+                Toast.makeText(this, "翻譯引擎已更新", Toast.LENGTH_SHORT).show();
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    private void pushTranslateConfigToDiscord() {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("translateEnabled", config.translateEnabled);
+            obj.put("translateMode", config.translateMode);
+            obj.put("translateTargetLang", config.translateTargetLang);
+            obj.put("translateProvider", config.translateProvider);
+            Intent intent = new Intent(SyncReceiver.ACTION_CMD_TO_DISCORD);
+            intent.setPackage(TARGET_PACKAGE);
+            intent.putExtra("cmd", "UPDATE_TRANSLATE_CONFIG");
+            intent.putExtra("translate_config_json", obj.toString());
+            sendBroadcast(intent);
+        } catch (Throwable ignored) {}
     }
 
     private FrameLayout makeCircleIconLink(int iconRes, final String url) {

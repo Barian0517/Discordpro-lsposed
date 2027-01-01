@@ -26,10 +26,14 @@ public class SyncReceiver extends BroadcastReceiver {
             AccountStore.mergeAccountsFromJson(context, accountsJson);
         }
 
-        // Push merged full account list back to Discord so both sides stay 100% in sync!
+        // Only push merged account list back to Discord if DiscordPro has accounts
+        // that Discord didn't already send (prevents infinite sync ping-pong!).
         try {
             String mergedJson = AccountStore.loadAccountsJson(context);
-            if (mergedJson != null && !mergedJson.equals("[]")) {
+            boolean needPushBack = mergedJson != null
+                && !mergedJson.equals("[]")
+                && (accountsJson == null || accountsJson.isEmpty() || !mergedJson.equals(accountsJson));
+            if (needPushBack) {
                 Intent reply = new Intent(ACTION_CMD_TO_DISCORD);
                 reply.setPackage("com.discord");
                 reply.putExtra("cmd", "SYNC_ACCOUNTS");

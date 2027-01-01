@@ -14,6 +14,10 @@
   if (CFG.blockedWarn === undefined) CFG.blockedWarn = true;
   if (CFG.publicMsgScan === undefined) CFG.publicMsgScan = true;
   if (CFG.accountSwitcher === undefined) CFG.accountSwitcher = true;
+  if (CFG.translateEnabled === undefined) CFG.translateEnabled = true;
+  if (!CFG.translateMode) CFG.translateMode = "manual";
+  if (!CFG.translateTargetLang) CFG.translateTargetLang = "zh-TW";
+  if (!CFG.translateProvider) CFG.translateProvider = "google";
 
   if (globalThis.__DC_MOD_MAIN_INSTALLED) return;
   globalThis.__DC_MOD_MAIN_INSTALLED = true;
@@ -246,6 +250,11 @@
     globalThis.__DC_MOD_INITIAL_STORE && typeof globalThis.__DC_MOD_INITIAL_STORE === "object"
       ? globalThis.__DC_MOD_INITIAL_STORE
       : {};
+  var pushMsgCache =
+    globalThis.__DC_MOD_PUSH_CACHE && typeof globalThis.__DC_MOD_PUSH_CACHE === "object"
+      ? globalThis.__DC_MOD_PUSH_CACHE
+      : Object.create(null);
+  var pushCacheDirty = false;
 
   var perAccountStore =
     INIT_STORE.perAccount && typeof INIT_STORE.perAccount === "object"
@@ -295,6 +304,9 @@
     if (!b.localGuildsCache || typeof b.localGuildsCache !== "object") {
       b.localGuildsCache = Object.create(null);
     }
+    if (!b.deletedMessages || typeof b.deletedMessages !== "object") {
+      b.deletedMessages = Object.create(null);
+    }
     return b;
   }
 
@@ -338,6 +350,10 @@
       var payload = {
         storeJson: JSON.stringify(storeObj),
       };
+      if (pushCacheDirty) {
+        payload.pushCacheJson = JSON.stringify(pushMsgCache);
+        pushCacheDirty = false;
+      }
       if (syncModuleApp) {
         var cur = typeof getCurrentAccountInfo === "function" ? getCurrentAccountInfo() : null;
         if (cur) payload.currentAccountJson = JSON.stringify(cur);
@@ -473,6 +489,203 @@
   // 3. Feature 1: Anti-Recall (防撤回)
   // =========================================================================
   var deletedMessageIds = new Set();
+  var deletedPersistTimer = null;
+
+  function hydrateDeletedIdsFromStore() {
+    try {
+      var uids = Object.keys(perAccountStore);
+      for (var i = 0; i < uids.length; i++) {
+        var dm = perAccountStore[uids[i]] && perAccountStore[uids[i]].deletedMessages;
+        if (!dm || typeof dm !== "object") continue;
+        var chs = Object.keys(dm);
+        for (var j = 0; j < chs.length; j++) {
+          var chMap = dm[chs[j]];
+          if (!chMap || typeof chMap !== "object") continue;
+          var mids = Object.keys(chMap);
+          for (var k = 0; k < mids.length; k++) {
+            deletedMessageIds.add(String(mids[k]));
+          }
+        }
+      }
+    } catch (_) {}
+  }
+  hydrateDeletedIdsFromStore();
+
+  function compareSnowflakes(a, b) {
+    var sa = String(a || "");
+    var sb = String(b || "");
+    if (sa.length !== sb.length) return sa.length - sb.length;
+    if (sa === sb) return 0;
+    return sa < sb ? -1 : 1;
+  }
+
+  function saveDeletedMessageSnapshot(chId, payload) {
+    if (!chId || !payload || !payload.id) return;
+    try {
+      var bucket = getAccountBucket();
+      var dm = bucket.deletedMessages;
+      if (!dm[chId] || typeof dm[chId] !== "object") {
+        dm[chId] = Object.create(null);
+      }
+      var copy = Object.assign({}, payload, { _dcDeletedAt: Date.now() });
+      dm[chId][String(payload.id)] = copy;
+      deletedMessageIds.add(String(payload.id));
+
+      // Cap total stored deleted messages per account to 150 (evict oldest)
+      var allEntries = [];
+      var chKeys = Object.keys(dm);
+      for (var i = 0; i < chKeys.length; i++) {
+        var cmap = dm[chKeys[i]];
+        if (!cmap || typeof cmap !== "object") continue;
+        var mKeys = Object.keys(cmap);
+        for (var j = 0; j < mKeys.length; j++) {
+          var item = cmap[mKeys[j]];
+          allEntries.push({ ch: chKeys[i], id: mKeys[j], ts: (item && item._dcDeletedAt) || 0 });
+        }
+      }
+      if (allEntries.length > 150) {
+        allEntries.sort(function (x, y) {
+          return x.ts - y.ts;
+        });
+        var toRemove = allEntries.length - 150;
+        for (var r = 0; r < toRemove; r++) {
+          var e = allEntries[r];
+          if (dm[e.ch]) {
+            delete dm[e.ch][e.id];
+            if (Object.keys(dm[e.ch]).length === 0) delete dm[e.ch];
+          }
+        }
+      }
+
+      if (deletedPersistTimer) clearTimeout(deletedPersistTimer);
+      deletedPersistTimer = setTimeout(function () {
+        deletedPersistTimer = null;
+        persistAllToNativeFile(false);
+      }, 350);
+    } catch (_) {}
+  }
+
+  function injectSavedDeletedMessages(event) {
+    try {
+      if (!event || !Array.isArray(event.messages)) return;
+      var chId = event.channelId || event.channel_id;
+      if (!chId) return;
+      var sch = String(chId);
+      var bucket = getAccountBucket();
+      var chMap = bucket.deletedMessages && bucket.deletedMessages[sch];
+      var hasPushForCh = !!(pushMsgCache && pushMsgCache[sch] && Object.keys(pushMsgCache[sch]).length > 0);
+      var savedIds = chMap && typeof chMap === "object" ? Object.keys(chMap) : [];
+      if (savedIds.length === 0 && !hasPushForCh) return;
+
+      var existingIds = new Set();
+      var oldestId = null;
+      var newestId = null;
+      for (var i = 0; i < event.messages.length; i++) {
+        var m = event.messages[i];
+        if (!m || !m.id) continue;
+        var sid = String(m.id);
+        existingIds.add(sid);
+        if (!oldestId || compareSnowflakes(sid, oldestId) < 0) oldestId = sid;
+        if (!newestId || compareSnowflakes(sid, newestId) > 0) newestId = sid;
+      }
+
+      var descending = true;
+      if (event.messages.length >= 2 && event.messages[0] && event.messages[event.messages.length - 1]) {
+        descending =
+          compareSnowflakes(event.messages[0].id, event.messages[event.messages.length - 1].id) >= 0;
+      }
+
+      var isLatestPage = !event.isBefore && !event.isAfter;
+
+      // Offline Push Anti-Recall: on authoritative server load (LOAD_MESSAGES_SUCCESS),
+      // any message captured via FCM push while Discord was closed that is missing from
+      // the server's response within this page's range was deleted while offline!
+      if (event.type === "LOAD_MESSAGES_SUCCESS" && pushMsgCache && pushMsgCache[sch]) {
+        var pushCh = pushMsgCache[sch];
+        var pushIds = Object.keys(pushCh);
+        for (var p = 0; p < pushIds.length; p++) {
+          var pid = pushIds[p];
+          var pMsg = pushCh[pid];
+          if (existingIds.has(pid)) {
+            // Still alive on server -> prune from push cache
+            delete pushCh[pid];
+            pushCacheDirty = true;
+            continue;
+          }
+          if (!pMsg || !pMsg.id || !pMsg.author) {
+            delete pushCh[pid];
+            pushCacheDirty = true;
+            continue;
+          }
+          var pInRange = false;
+          if (event.messages.length === 0) {
+            pInRange = true;
+          } else if (isLatestPage) {
+            pInRange = compareSnowflakes(pid, oldestId) >= 0;
+          } else {
+            pInRange = compareSnowflakes(pid, oldestId) >= 0 && compareSnowflakes(pid, newestId) <= 0;
+          }
+          if (pInRange) {
+            var cleanPush = Object.assign({}, pMsg);
+            delete cleanPush._dcPushAt;
+            saveDeletedMessageSnapshot(sch, cleanPush);
+            delete pushCh[pid];
+            pushCacheDirty = true;
+            nativeLog("Anti-Recall promoted offline push-deleted msg id=" + pid + " ch=" + sch);
+          }
+        }
+        if (Object.keys(pushCh).length === 0) {
+          delete pushMsgCache[sch];
+        }
+        if (pushCacheDirty) {
+          if (deletedPersistTimer) clearTimeout(deletedPersistTimer);
+          deletedPersistTimer = setTimeout(function () {
+            deletedPersistTimer = null;
+            persistAllToNativeFile(false);
+          }, 400);
+        }
+        // Refresh chMap / savedIds since we may have just promoted offline-deleted messages
+        chMap = bucket.deletedMessages && bucket.deletedMessages[sch];
+        savedIds = chMap && typeof chMap === "object" ? Object.keys(chMap) : [];
+      }
+
+      var added = 0;
+      for (var j = 0; j < savedIds.length; j++) {
+        var id = savedIds[j];
+        if (existingIds.has(id)) {
+          deletedMessageIds.add(id);
+          continue;
+        }
+        var saved = chMap[id];
+        if (!saved || !saved.id || !saved.author) continue;
+        var inRange = false;
+        if (event.messages.length === 0) {
+          inRange = true;
+        } else if (isLatestPage) {
+          inRange = compareSnowflakes(id, oldestId) >= 0;
+        } else {
+          inRange = compareSnowflakes(id, oldestId) >= 0 && compareSnowflakes(id, newestId) <= 0;
+        }
+        if (!inRange) continue;
+
+        var clean = Object.assign({}, saved);
+        delete clean._dcDeletedAt;
+        event.messages.push(clean);
+        deletedMessageIds.add(id);
+        added++;
+      }
+
+      if (added > 0) {
+        event.messages.sort(function (a, b) {
+          var cmp = compareSnowflakes(a && a.id, b && b.id);
+          return descending ? -cmp : cmp;
+        });
+        nativeLog("Anti-Recall re-injected " + added + " deleted msg(s) on " + event.type + " ch=" + sch);
+      }
+    } catch (e) {
+      warn("injectSavedDeletedMessages err: " + e);
+    }
+  }
   var patched = {
     fluxDispatcher: false,
     rowManager: false,
@@ -486,28 +699,443 @@
     accountSwitcher: false,
   };
 
-  function setupAntiRecall() {
-    if (!CFG.antiRecall) return;
+  function nativeLog(msg) {
+    try {
+      var RN = findByProps("View", "Text", "Linking");
+      var Linking = RN && RN.Linking;
+      if (Linking && typeof Linking.openURL === "function") {
+        Linking.openURL("dcmod://log/" + encodeURIComponent(String(msg))).catch(function () {});
+      }
+    } catch (_) {}
+  }
 
+  // =========================================================================
+  // 3B. Message Translation Engine (Google / MyMemory + Cache + Queue)
+  // =========================================================================
+  var translationCache = Object.create(null); // key: msgId + "::" + targetLang -> { translated, detectedLang, sourceText, targetLang, ts }
+  var msgTranslateView = Object.create(null); // msgId -> "original" | "bilingual" | "translated"
+  var translationInFlight = new Set();
+  var translationQueue = [];
+  var activeTranslateCount = 0;
+  var MAX_CONCURRENT_TRANSLATE = 3;
+
+  var TRANSLATE_LANG_NAMES = {
+    "zh-TW": "繁體中文",
+    "zh-CN": "簡體中文",
+    en: "English",
+    ja: "日本語",
+    ko: "한국어",
+    fr: "Français",
+    de: "Deutsch",
+    es: "Español",
+  };
+
+  function getLangDisplayName(code) {
+    return TRANSLATE_LANG_NAMES[code] || code || "zh-TW";
+  }
+
+  function getTranslationCacheKey(msgId, targetLang) {
+    return String(msgId) + "::" + String(targetLang || CFG.translateTargetLang || "zh-TW");
+  }
+
+  function getCachedTranslation(msgId, targetLang) {
+    return translationCache[getTranslationCacheKey(msgId, targetLang)] || null;
+  }
+
+  function setCachedTranslation(msgId, targetLang, entry) {
+    var keys = Object.keys(translationCache);
+    if (keys.length > 400) {
+      keys.sort(function (a, b) {
+        return ((translationCache[a] && translationCache[a].ts) || 0) - ((translationCache[b] && translationCache[b].ts) || 0);
+      });
+      for (var i = 0; i < 80; i++) delete translationCache[keys[i]];
+    }
+    translationCache[getTranslationCacheKey(msgId, targetLang)] = entry;
+  }
+
+  function stripDiscordTokens(text) {
+    return String(text || "")
+      .replace(/<a?:[a-zA-Z0-9_]+:\d+>/g, " ")
+      .replace(/<[@#][!&]?\d+>/g, " ")
+      .replace(/https?:\/\/\S+/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function shouldSkipAutoTranslate(text, targetLang) {
+    var cleaned = stripDiscordTokens(text);
+    if (cleaned.length < 2) return true;
+    // Skip pure numbers / punctuation
+    if (!/[A-Za-z\u00C0-\u024F\u0400-\u04FF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/.test(cleaned)) {
+      return true;
+    }
+    var cjk = (cleaned.match(/[\u3400-\u9FFF]/g) || []).length;
+    var kana = (cleaned.match(/[\u3040-\u30FF]/g) || []).length;
+    var hangul = (cleaned.match(/[\uAC00-\uD7AF]/g) || []).length;
+    var latin = (cleaned.match(/[A-Za-z]/g) || []).length;
+    var letters = cjk + kana + hangul + latin;
+    if (letters === 0) return true;
+
+    var tl = String(targetLang || "zh-TW").toLowerCase();
+    if (tl === "zh-tw" || tl === "zh-cn") {
+      if (kana === 0 && hangul === 0 && cjk / letters >= 0.5) return true;
+    } else if (tl === "ja") {
+      if (kana > 0 && hangul === 0) return true;
+    } else if (tl === "ko") {
+      if (hangul / letters >= 0.35) return true;
+    } else if (tl === "en") {
+      if (cjk === 0 && kana === 0 && hangul === 0 && latin / letters >= 0.85) return true;
+    }
+    return false;
+  }
+
+  function translateViaGoogle(text, targetLang) {
+    var url =
+      "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=" +
+      encodeURIComponent(targetLang) +
+      "&dt=t&q=" +
+      encodeURIComponent(text);
+    return fetch(url, { method: "GET" })
+      .then(function (res) {
+        if (!res.ok) throw new Error("Google HTTP " + res.status);
+        return res.json();
+      })
+      .then(function (data) {
+        if (!Array.isArray(data) || !Array.isArray(data[0])) {
+          throw new Error("Invalid Google translate response");
+        }
+        var out = "";
+        for (var i = 0; i < data[0].length; i++) {
+          if (data[0][i] && typeof data[0][i][0] === "string") {
+            out += data[0][i][0];
+          }
+        }
+        var detected = typeof data[2] === "string" ? data[2] : "auto";
+        if (!out.trim()) throw new Error("Empty translation");
+        return { translated: out.trim(), detectedLang: detected };
+      });
+  }
+
+  function translateViaMyMemory(text, targetLang) {
+    var url =
+      "https://api.mymemory.translated.net/get?q=" +
+      encodeURIComponent(text) +
+      "&langpair=" +
+      encodeURIComponent("autodetect|" + targetLang);
+    return fetch(url, { method: "GET" })
+      .then(function (res) {
+        if (!res.ok) throw new Error("MyMemory HTTP " + res.status);
+        return res.json();
+      })
+      .then(function (data) {
+        var tr = data && data.responseData && data.responseData.translatedText;
+        if (!tr || typeof tr !== "string" || !tr.trim()) {
+          throw new Error("Empty MyMemory translation");
+        }
+        return { translated: tr.trim(), detectedLang: "auto" };
+      });
+  }
+
+  function translateTextWithFallback(text, targetLang) {
+    var tl = targetLang || CFG.translateTargetLang || "zh-TW";
+    var useMyMemory = CFG.translateProvider === "mymemory";
+    var primary = useMyMemory ? translateViaMyMemory : translateViaGoogle;
+    var secondary = useMyMemory ? translateViaGoogle : translateViaMyMemory;
+    return primary(text, tl).catch(function () {
+      return secondary(text, tl);
+    });
+  }
+
+  function refreshMessageRowInChat(chId, msgId) {
+    try {
+      var MessageStore = findByStoreName("MessageStore") || findByProps("getMessage", "getMessages");
+      var FluxDispatcher =
+        (MessageStore && MessageStore._dispatcher) ||
+        findByProps("addInterceptor", "dispatch", "subscribe") ||
+        findByProps("dispatch", "subscribe", "register");
+      if (!MessageStore || !FluxDispatcher || typeof FluxDispatcher.dispatch !== "function") return;
+      var msg = typeof MessageStore.getMessage === "function" ? MessageStore.getMessage(String(chId), String(msgId)) : null;
+      if (!msg || !msg.id || !msg.author || !msg.author.id) return;
+
+      var safeIso = function (val) {
+        try {
+          if (!val) return undefined;
+          if (typeof val === "string") return val;
+          if (typeof val.toISOString === "function") return val.toISOString();
+          if (typeof val.valueOf === "function") {
+            var ms = val.valueOf();
+            if (typeof ms === "number" && isFinite(ms)) return new Date(ms).toISOString();
+          }
+        } catch (_) {}
+        return undefined;
+      };
+      var author = msg.author;
+      var payload = {
+        id: String(msg.id),
+        channel_id: String(msg.channel_id || chId),
+        content: typeof msg.content === "string" ? msg.content : "",
+        author: {
+          id: String(author.id),
+          username: author.username || "unknown",
+          discriminator: author.discriminator || "0",
+          avatar: author.avatar || null,
+          global_name: author.globalName || author.global_name || null,
+          bot: !!author.bot,
+          public_flags: typeof author.publicFlags === "number" ? author.publicFlags : (author.public_flags || 0),
+        },
+        timestamp: safeIso(msg.timestamp) || new Date().toISOString(),
+        edited_timestamp: safeIso(msg.editedTimestamp || msg.edited_timestamp) || null,
+        tts: !!msg.tts,
+        mention_everyone: !!msg.mentionEveryone || !!msg.mention_everyone,
+        mentions: Array.isArray(msg.mentions) ? msg.mentions : [],
+        mention_roles: Array.isArray(msg.mentionRoles) ? msg.mentionRoles : [],
+        attachments: Array.isArray(msg.attachments) ? msg.attachments : [],
+        embeds: Array.isArray(msg.embeds) ? msg.embeds : [],
+        pinned: !!msg.pinned,
+        type: typeof msg.type === "number" ? msg.type : 0,
+        flags: typeof msg.flags === "number" ? msg.flags : 0,
+      };
+      if (msg.guild_id) payload.guild_id = String(msg.guild_id);
+      if (Array.isArray(msg.components) && msg.components.length > 0) payload.components = msg.components;
+      if (Array.isArray(msg.stickerItems) && msg.stickerItems.length > 0) payload.sticker_items = msg.stickerItems;
+
+      var doDispatch = function () {
+        try {
+          if (typeof FluxDispatcher.isDispatching === "function" && FluxDispatcher.isDispatching()) {
+            setTimeout(doDispatch, 50);
+            return;
+          }
+          FluxDispatcher.dispatch({
+            type: "MESSAGE_UPDATE",
+            message: payload,
+            optimistic: false,
+            sendMessageOptions: {},
+            isPushNotification: false,
+            __dcModRefresh: true,
+          });
+        } catch (e) {
+          warn("refreshMessageRowInChat err: " + e);
+        }
+      };
+      setTimeout(doDispatch, 15);
+    } catch (e) {
+      warn("refreshMessageRowInChat outer err: " + e);
+    }
+  }
+
+  function pumpTranslationQueue() {
+    while (activeTranslateCount < MAX_CONCURRENT_TRANSLATE && translationQueue.length > 0) {
+      var job = translationQueue.shift();
+      (function (j) {
+        activeTranslateCount++;
+        translateTextWithFallback(j.text, j.targetLang)
+          .then(function (res) {
+            // If auto-translated and translation is identical to original, skip noise
+            var sameText = res.translated.toLowerCase() === j.text.trim().toLowerCase();
+            setCachedTranslation(j.msgId, j.targetLang, {
+              translated: res.translated,
+              detectedLang: res.detectedLang,
+              sourceText: j.text,
+              targetLang: j.targetLang,
+              sameText: sameText,
+              ts: Date.now(),
+            });
+            if (j.desiredView) {
+              msgTranslateView[j.msgId] = j.desiredView;
+            }
+            if (!sameText || j.isManual) {
+              refreshMessageRowInChat(j.chId, j.msgId);
+            }
+            if (typeof j.onDone === "function") j.onDone(null, res);
+          })
+          .catch(function (err) {
+            warn("Translate error for msg " + j.msgId + ": " + err);
+            if (typeof j.onDone === "function") j.onDone(err);
+          })
+          .then(function () {
+            translationInFlight.delete(j.key);
+            activeTranslateCount = Math.max(0, activeTranslateCount - 1);
+            pumpTranslationQueue();
+          });
+      })(job);
+    }
+  }
+
+  function requestTranslateMessage(chId, msgId, rawText, isManual, desiredView, forceRetranslate, onDone) {
+    var text = String(rawText || "").trim();
+    if (!text || !chId || !msgId) return;
+    var tl = CFG.translateTargetLang || "zh-TW";
+    var sid = String(msgId);
+    var sch = String(chId);
+    var key = getTranslationCacheKey(sid, tl);
+
+    if (!forceRetranslate) {
+      var cached = translationCache[key];
+      if (cached) {
+        if (desiredView) msgTranslateView[sid] = desiredView;
+        refreshMessageRowInChat(sch, sid);
+        if (typeof onDone === "function") onDone(null, cached);
+        return;
+      }
+    }
+
+    if (translationInFlight.has(key)) return;
+    translationInFlight.add(key);
+
+    var job = {
+      key: key,
+      chId: sch,
+      msgId: sid,
+      text: text,
+      targetLang: tl,
+      isManual: !!isManual,
+      desiredView: desiredView || null,
+      onDone: onDone,
+    };
+    if (isManual) {
+      translationQueue.unshift(job);
+    } else {
+      translationQueue.push(job);
+    }
+    pumpTranslationQueue();
+  }
+
+  function setMessageTranslateView(chId, msgId, viewMode) {
+    msgTranslateView[String(msgId)] = viewMode;
+    refreshMessageRowInChat(String(chId), String(msgId));
+  }
+
+  function getEffectiveTranslateView(msgId) {
+    var sid = String(msgId);
+    if (msgTranslateView[sid]) return msgTranslateView[sid];
+    if (CFG.translateMode === "auto_replace") return "translated";
+    if (CFG.translateMode === "auto_bilingual") return "bilingual";
+    return "original";
+  }
+
+  function setupAntiRecall() {
+    if (!CFG.antiRecall && !CFG.translateEnabled) return;
+
+    var MessageStore = findByStoreName("MessageStore") || findByProps("getMessage", "getMessages");
     var FluxDispatcher =
+      (MessageStore && MessageStore._dispatcher) ||
       findByProps("addInterceptor", "dispatch", "subscribe") ||
       findByProps("_interceptors", "dispatch", "subscribe") ||
       findByProps("dispatch", "subscribe", "register");
-    var MessageStore = findByStoreName("MessageStore") || findByProps("getMessage", "getMessages");
+    var SelectedChannelStore =
+      findByStoreName("SelectedChannelStore") || findByProps("getChannelId", "getVoiceChannelId");
+
+    function safeIsoTime(val, fallbackNow) {
+      try {
+        if (!val) return fallbackNow ? new Date().toISOString() : undefined;
+        if (typeof val === "string") return val;
+        if (typeof val.toISOString === "function") return val.toISOString();
+        if (typeof val.valueOf === "function") {
+          var ms = val.valueOf();
+          if (typeof ms === "number" && isFinite(ms)) return new Date(ms).toISOString();
+        }
+        var d = new Date(val);
+        if (!isNaN(d.getTime())) return d.toISOString();
+      } catch (_) {}
+      return fallbackNow ? new Date().toISOString() : undefined;
+    }
+
+    function buildSafeMessageUpdatePayload(msg, chId, guildId) {
+      if (!msg || !msg.id || !msg.author || !msg.author.id) return null;
+      var author = msg.author;
+      var payload = {
+        id: String(msg.id),
+        channel_id: String(msg.channel_id || chId),
+        content: typeof msg.content === "string" ? msg.content : "",
+        author: {
+          id: String(author.id),
+          username: author.username || "unknown",
+          discriminator: author.discriminator || "0",
+          avatar: author.avatar || null,
+          global_name: author.globalName || author.global_name || null,
+          bot: !!author.bot,
+          public_flags: typeof author.publicFlags === "number" ? author.publicFlags : (author.public_flags || 0),
+        },
+        timestamp: safeIsoTime(msg.timestamp, true),
+        edited_timestamp: safeIsoTime(msg.editedTimestamp || msg.edited_timestamp, true),
+        tts: !!msg.tts,
+        mention_everyone: !!msg.mentionEveryone || !!msg.mention_everyone,
+        mentions: Array.isArray(msg.mentions) ? msg.mentions : [],
+        mention_roles: Array.isArray(msg.mentionRoles) ? msg.mentionRoles : (Array.isArray(msg.mention_roles) ? msg.mention_roles : []),
+        attachments: Array.isArray(msg.attachments) ? msg.attachments : [],
+        embeds: Array.isArray(msg.embeds) ? msg.embeds : [],
+        pinned: !!msg.pinned,
+        type: typeof msg.type === "number" ? msg.type : 0,
+        flags: typeof msg.flags === "number" ? msg.flags : 0,
+      };
+      var gid = guildId || msg.guild_id;
+      if (gid) payload.guild_id = String(gid);
+      if (Array.isArray(msg.components) && msg.components.length > 0) payload.components = msg.components;
+      if (Array.isArray(msg.stickerItems) && msg.stickerItems.length > 0) payload.sticker_items = msg.stickerItems;
+      return payload;
+    }
+
+    function scheduleVisualRefresh(dispatcher, sch, sid, guildId, delayMs) {
+      setTimeout(function () {
+        try {
+          // Only dispatch visual refresh if the user is currently viewing this channel;
+          // otherwise deletedMessageIds already marks it when they open the channel later.
+          var curCh =
+            SelectedChannelStore && typeof SelectedChannelStore.getChannelId === "function"
+              ? SelectedChannelStore.getChannelId()
+              : null;
+          if (!curCh || String(curCh) !== sch) return;
+
+          if (!MessageStore) {
+            MessageStore = findByStoreName("MessageStore") || findByProps("getMessage", "getMessages");
+          }
+          var msg =
+            MessageStore && typeof MessageStore.getMessage === "function"
+              ? MessageStore.getMessage(sch, sid)
+              : null;
+          var payload = buildSafeMessageUpdatePayload(msg, sch, guildId);
+          if (!payload || !dispatcher || typeof dispatcher.dispatch !== "function") return;
+          if (typeof dispatcher.isDispatching === "function" && dispatcher.isDispatching()) {
+            scheduleVisualRefresh(dispatcher, sch, sid, guildId, 80);
+            return;
+          }
+          dispatcher.dispatch({
+            type: "MESSAGE_UPDATE",
+            message: payload,
+            optimistic: false,
+            sendMessageOptions: {},
+            isPushNotification: false,
+            __dcModRefresh: true,
+          });
+        } catch (e) {
+          warn("Anti-Recall refresh dispatch err: " + e);
+        }
+      }, delayMs || 30);
+    }
 
     function handleDeleteEvent(event, dispatcher) {
-      if (!event || event.__dcModAllowDelete || event.__dcModHandled) return false;
+      if (!event || event.__dcModAllowDelete) return false;
+      if (event.__dcModHandled) return true;
 
       if (event.type === "CHANNEL_SELECT" && !patched.rowManager) {
         setTimeout(setupAntiRecall, 100);
         return false;
       }
 
+      // Re-inject persisted deleted messages whenever Discord reloads a channel from server or SQLite
+      if (
+        (event.type === "LOAD_MESSAGES_SUCCESS" || event.type === "LOCAL_MESSAGES_LOADED") &&
+        !event.__dcModReinjected
+      ) {
+        event.__dcModReinjected = true;
+        injectSavedDeletedMessages(event);
+        return false;
+      }
+
       if (event.type === "MESSAGE_DELETE") {
         if (!patched.rowManager) {
-          try {
-            setupAntiRecall();
-          } catch (_) {}
+          // NEVER run module scan synchronously inside FluxDispatcher!
+          setTimeout(setupAntiRecall, 50);
         }
         var id = event.id || event.messageId;
         var chId = event.channelId || event.channel_id;
@@ -517,36 +1145,26 @@
         var sid = String(id);
         var sch = String(chId);
         deletedMessageIds.add(sid);
-        log("Anti-Recall intercepted MESSAGE_DELETE id=" + sid + " ch=" + sch);
 
-        // Trigger MESSAGE_UPDATE asynchronously so ChatList re-renders this row with (delete) + light red bg
-        setTimeout(function () {
-          try {
-            var msg =
-              MessageStore && typeof MessageStore.getMessage === "function"
-                ? MessageStore.getMessage(sch, sid)
-                : null;
-            if (msg && dispatcher && typeof dispatcher.dispatch === "function") {
-              dispatcher.dispatch({
-                type: "MESSAGE_UPDATE",
-                message: {
-                  id: msg.id,
-                  channel_id: msg.channel_id || sch,
-                  guild_id: event.guildId || event.guild_id || msg.guild_id,
-                  content: msg.content,
-                  edited_timestamp: msg.editedTimestamp
-                    ? new Date(msg.editedTimestamp).toISOString()
-                    : new Date().toISOString(),
-                },
-                optimistic: false,
-                sendMessageOptions: {},
-                isPushNotification: false,
-              });
-            }
-          } catch (e) {
-            warn("Anti-Recall refresh dispatch err: " + e);
+        // Snapshot message synchronously from MessageStore before anything else can touch it
+        try {
+          if (!MessageStore) {
+            MessageStore = findByStoreName("MessageStore") || findByProps("getMessage", "getMessages");
           }
-        }, 0);
+          var origMsg =
+            MessageStore && typeof MessageStore.getMessage === "function"
+              ? MessageStore.getMessage(sch, sid)
+              : null;
+          var snap = buildSafeMessageUpdatePayload(origMsg, sch, event.guildId || event.guild_id);
+          if (snap) {
+            saveDeletedMessageSnapshot(sch, snap);
+          }
+        } catch (_) {}
+
+        log("Anti-Recall intercepted MESSAGE_DELETE id=" + sid + " ch=" + sch);
+        nativeLog("Anti-Recall intercepted MESSAGE_DELETE id=" + sid + " ch=" + sch);
+
+        scheduleVisualRefresh(dispatcher, sch, sid, event.guildId || event.guild_id, 30);
         return true; // DROP original MESSAGE_DELETE!
       }
 
@@ -555,46 +1173,34 @@
         if (!bulkCh) return false;
         event.__dcModHandled = true;
         var bch = String(bulkCh);
+        if (!MessageStore) {
+          MessageStore = findByStoreName("MessageStore") || findByProps("getMessage", "getMessages");
+        }
         for (var i = 0; i < event.ids.length; i++) {
-          deletedMessageIds.add(String(event.ids[i]));
+          var bsid = String(event.ids[i]);
+          deletedMessageIds.add(bsid);
+          try {
+            var bm =
+              MessageStore && typeof MessageStore.getMessage === "function"
+                ? MessageStore.getMessage(bch, bsid)
+                : null;
+            var bsnap = buildSafeMessageUpdatePayload(bm, bch, event.guildId || event.guild_id);
+            if (bsnap) saveDeletedMessageSnapshot(bch, bsnap);
+          } catch (_) {}
         }
         log("Anti-Recall intercepted MESSAGE_DELETE_BULK count=" + event.ids.length + " ch=" + bch);
-        var idsCopy = event.ids.slice();
-        setTimeout(function () {
-          for (var j = 0; j < idsCopy.length; j++) {
-            try {
-              var mid = String(idsCopy[j]);
-              var mObj =
-                MessageStore && typeof MessageStore.getMessage === "function"
-                  ? MessageStore.getMessage(bch, mid)
-                  : null;
-              if (mObj && dispatcher && typeof dispatcher.dispatch === "function") {
-                dispatcher.dispatch({
-                  type: "MESSAGE_UPDATE",
-                  message: {
-                    id: mObj.id,
-                    channel_id: mObj.channel_id || bch,
-                    guild_id: event.guildId || event.guild_id || mObj.guild_id,
-                    content: mObj.content,
-                    edited_timestamp: mObj.editedTimestamp
-                      ? new Date(mObj.editedTimestamp).toISOString()
-                      : new Date().toISOString(),
-                  },
-                  optimistic: false,
-                  sendMessageOptions: {},
-                  isPushNotification: false,
-                });
-              }
-            } catch (_) {}
-          }
-        }, 0);
+        nativeLog("Anti-Recall intercepted MESSAGE_DELETE_BULK count=" + event.ids.length + " ch=" + bch);
+        var limit = Math.min(event.ids.length, 15);
+        for (var j = 0; j < limit; j++) {
+          scheduleVisualRefresh(dispatcher, bch, String(event.ids[j]), event.guildId || event.guild_id, 40 + j * 25);
+        }
         return true; // DROP original MESSAGE_DELETE_BULK!
       }
 
       return false;
     }
 
-    if (FluxDispatcher && !patched.fluxDispatcher) {
+    if (CFG.antiRecall && FluxDispatcher && !patched.fluxDispatcher) {
       patched.fluxDispatcher = true;
 
       // 1. Official FluxDispatcher.addInterceptor (catches internal _dispatch & bound dispatch!)
@@ -617,36 +1223,42 @@
         });
       }
 
-      // 2. Also wrap _dispatch & dispatch as belt-and-suspenders
-      if (typeof FluxDispatcher._dispatch === "function") {
-        var origInternalDispatch = FluxDispatcher._dispatch;
-        FluxDispatcher._dispatch = function (event) {
-          try {
-            if (handleDeleteEvent(event, FluxDispatcher)) return;
-          } catch (_) {}
-          return origInternalDispatch.apply(this, arguments);
-        };
+      // 2. Also wrap _dispatch, _dispatchWithLogging, _dispatchWithDevtools, dirtyDispatch & dispatch
+      var dispatchMethods = [
+        "_dispatch",
+        "_dispatchWithLogging",
+        "_dispatchWithDevtools",
+        "dirtyDispatch",
+        "dispatch",
+      ];
+      var wrappedList = [];
+      for (var dm = 0; dm < dispatchMethods.length; dm++) {
+        (function (mName) {
+          if (typeof FluxDispatcher[mName] === "function") {
+            var origFn = FluxDispatcher[mName];
+            FluxDispatcher[mName] = function (event) {
+              try {
+                if (handleDeleteEvent(event, FluxDispatcher)) return;
+              } catch (_) {}
+              return origFn.apply(this, arguments);
+            };
+            wrappedList.push(mName);
+          }
+        })(dispatchMethods[dm]);
       }
 
-      var origDispatch = FluxDispatcher.dispatch;
-      if (typeof origDispatch === "function") {
-        FluxDispatcher.dispatch = function (event) {
-          try {
-            if (handleDeleteEvent(event, FluxDispatcher)) return;
-          } catch (_) {}
-          return origDispatch.apply(this, arguments);
-        };
-      }
-
-      log(
-        "Patched FluxDispatcher for Anti-Recall (addInterceptor=" +
-          (typeof FluxDispatcher.addInterceptor === "function") +
-          ", _dispatch=" +
-          (typeof FluxDispatcher._dispatch === "function") +
-          ", hasMsgStore=" +
-          !!MessageStore +
-          ")"
-      );
+      var patchInfo =
+        "Patched FluxDispatcher (fromMsgStore=" +
+        !!(MessageStore && MessageStore._dispatcher === FluxDispatcher) +
+        ", addInterceptor=" +
+        (typeof FluxDispatcher.addInterceptor === "function") +
+        ", wrapped=[" +
+        wrappedList.join(",") +
+        "], hasMsgStore=" +
+        !!MessageStore +
+        ")";
+      log(patchInfo);
+      nativeLog(patchInfo);
     }
 
     // Patch RowManager.prototype.generate to mark deleted messages with (delete) + light red background block
@@ -684,6 +1296,10 @@
         var origGenerate = RowManager.prototype.generate;
         var RN = findByProps("processColor", "View");
         var processColor = RN && RN.processColor;
+        var cachedBgColor =
+          typeof processColor === "function" ? processColor("rgba(229, 57, 53, 0.16)") : 0x29e53935;
+        var cachedGutterColor =
+          typeof processColor === "function" ? processColor("rgba(229, 57, 53, 0.85)") : (0xd9e53935 | 0);
 
         RowManager.prototype.generate = function (data) {
           var row = origGenerate.apply(this, arguments);
@@ -691,8 +1307,69 @@
             var msgId =
               (data && data.message && data.message.id) ||
               (row && row.message && row.message.id);
-            if (row && msgId && deletedMessageIds.has(String(msgId))) {
-              if (row.message) {
+            // Strictly guard row.type === 1 (MessageRow) so we never corrupt separator/loading/group rows
+            if (row && row.type === 1 && row.message && msgId) {
+              var sid = String(msgId);
+              var isDeleted = CFG.antiRecall && deletedMessageIds.has(sid);
+
+              // 1. Translation rendering (original / bilingual / translated)
+              if (CFG.translateEnabled) {
+                var rawText =
+                  data && data.message && typeof data.message.content === "string"
+                    ? data.message.content
+                    : "";
+                var chIdForTr =
+                  (data && data.message && (data.message.channel_id || data.message.channelId)) ||
+                  (row.message && (row.message.channel_id || row.message.channelId)) ||
+                  (data && data.channelId);
+                var trEntry = getCachedTranslation(sid, CFG.translateTargetLang);
+                var viewMode = getEffectiveTranslateView(sid);
+
+                // Auto-translate in background when auto_bilingual or auto_replace is active
+                if (
+                  !trEntry &&
+                  rawText &&
+                  chIdForTr &&
+                  (CFG.translateMode === "auto_bilingual" || CFG.translateMode === "auto_replace") &&
+                  msgTranslateView[sid] !== "original" &&
+                  !shouldSkipAutoTranslate(rawText, CFG.translateTargetLang)
+                ) {
+                  requestTranslateMessage(chIdForTr, sid, rawText, false, null, false);
+                }
+
+                if (trEntry && trEntry.translated && viewMode !== "original") {
+                  if (viewMode === "translated") {
+                    row.message.content = [{ content: trEntry.translated, type: "text" }];
+                    var trEdited = row.message.edited;
+                    if (!trEdited || String(trEdited).indexOf("譯文") === -1) {
+                      row.message.edited = trEdited ? trEdited + " · 🌐 譯文" : "🌐 譯文";
+                    }
+                  } else if (viewMode === "bilingual" && Array.isArray(row.message.content)) {
+                    var hasBilingual = false;
+                    for (var bi = 0; bi < row.message.content.length; bi++) {
+                      var bNode = row.message.content[bi];
+                      if (bNode && typeof bNode.content === "string" && bNode.content.indexOf("🌐 ") !== -1) {
+                        hasBilingual = true;
+                        break;
+                      }
+                    }
+                    if (!hasBilingual) {
+                      row.message.content = row.message.content.concat([
+                        {
+                          content:
+                            (row.message.content.length > 0 ? "\n────────\n" : "") +
+                            "🌐 " +
+                            trEntry.translated,
+                          type: "text",
+                        },
+                      ]);
+                    }
+                  }
+                }
+              }
+
+              // 2. Anti-Recall deleted message marking
+              if (isDeleted) {
                 var oldEdited = row.message.edited;
                 if (!oldEdited || String(oldEdited).indexOf("delete") === -1) {
                   row.message.edited = oldEdited ? oldEdited + " (delete)" : "(delete)";
@@ -712,12 +1389,17 @@
                     ]);
                   }
                 }
-              }
-              if (typeof processColor === "function") {
-                row.backgroundHighlight = {
-                  backgroundColor: processColor("rgba(229, 57, 53, 0.16)"),
-                  gutterColor: processColor("rgba(229, 57, 53, 0.85)"),
-                };
+                if (
+                  typeof cachedBgColor === "number" &&
+                  isFinite(cachedBgColor) &&
+                  typeof cachedGutterColor === "number" &&
+                  isFinite(cachedGutterColor)
+                ) {
+                  row.backgroundHighlight = {
+                    backgroundColor: cachedBgColor,
+                    gutterColor: cachedGutterColor,
+                  };
+                }
               }
             }
           } catch (e) {
@@ -727,6 +1409,7 @@
         };
         patched.rowManager = true;
         log("Patched RowManager.prototype.generate");
+        nativeLog("Patched RowManager.prototype.generate (id=" + rmMod.id + ")");
       }
     }
   }
@@ -824,32 +1507,355 @@
       }
     }
 
-    // Also hook ActionSheet.openLazy / open to diagnose & inject Pin button if long-press opens a sheet
-    if (!patched.actionSheet) {
-      var ActionSheet = findByProps("openLazy", "hideActionSheet") || findByProps("open", "hideActionSheet");
-      if (ActionSheet) {
-        if (typeof ActionSheet.openLazy === "function") {
-          var origOpenLazy = ActionSheet.openLazy;
-          ActionSheet.openLazy = function (componentPromise, key, props) {
+    // ActionSheet hook moved to setupMessageActionSheetHook() so it works independently of pinCollapse
+  }
+
+  function createTranslateSheetBar(React, RN, message, channel, hideSheet) {
+    var View = RN.View;
+    var Text = RN.Text;
+    var Pressable = RN.Pressable || RN.TouchableOpacity;
+
+    return function DcModTranslateSheetBar() {
+      var msgId = message && message.id ? String(message.id) : "";
+      var chId =
+        (message && (message.channel_id || message.channelId)) ||
+        (channel && channel.id) ||
+        "";
+      var rawText = message && typeof message.content === "string" ? message.content.trim() : "";
+
+      var tickState = React.useState(0);
+      var setTick = tickState[1];
+      var busyState = React.useState(false);
+      var busy = busyState[0];
+      var setBusy = busyState[1];
+
+      if (!CFG.translateEnabled || !msgId || !chId || !rawText) return null;
+
+      var targetLang = CFG.translateTargetLang || "zh-TW";
+      var cached = getCachedTranslation(msgId, targetLang);
+      var currentView = cached ? getEffectiveTranslateView(msgId) : "original";
+
+      function doTranslate(desiredView, force) {
+        if (busy) return;
+        setBusy(true);
+        requestTranslateMessage(String(chId), msgId, rawText, true, desiredView, !!force, function () {
+          setBusy(false);
+          setTick(function (v) {
+            return v + 1;
+          });
+          if (typeof hideSheet === "function") {
             try {
-              log("ActionSheet.openLazy key=" + key + " propsKeys=" + (props ? Object.keys(props).join(",") : "null"));
+              hideSheet();
             } catch (_) {}
-            return origOpenLazy.apply(this, arguments);
-          };
-        }
-        if (typeof ActionSheet.open === "function") {
-          var origOpen = ActionSheet.open;
-          ActionSheet.open = function (key, component, props) {
-            try {
-              log("ActionSheet.open key=" + key + " propsKeys=" + (props ? Object.keys(props).join(",") : "null"));
-            } catch (_) {}
-            return origOpen.apply(this, arguments);
-          };
-        }
-        patched.actionSheet = true;
-        log("Patched ActionSheet observer");
+          }
+        });
       }
+
+      function switchView(mode) {
+        if (!cached && mode !== "original") {
+          doTranslate(mode, false);
+          return;
+        }
+        setMessageTranslateView(String(chId), msgId, mode);
+        if (typeof hideSheet === "function") {
+          try {
+            hideSheet();
+          } catch (_) {}
+        }
+      }
+
+      function makeSegBtn(label, active, onPress) {
+        return React.createElement(
+          Pressable,
+          {
+            onPress: onPress,
+            style: {
+              flex: 1,
+              paddingVertical: 8,
+              borderRadius: 10,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: active ? "#5865F2" : "transparent",
+            },
+          },
+          React.createElement(
+            Text,
+            {
+              style: {
+                color: active ? "#FFFFFF" : "#B5BAC1",
+                fontSize: 13,
+                fontWeight: active ? "700" : "500",
+              },
+            },
+            label
+          )
+        );
+      }
+
+      var headerText =
+        "🌐 訊息翻譯 → " +
+        getLangDisplayName(targetLang) +
+        (cached && cached.detectedLang && cached.detectedLang !== "auto"
+          ? " (" + cached.detectedLang + ")"
+          : "");
+
+      return React.createElement(
+        View,
+        {
+          style: {
+            marginHorizontal: 16,
+            marginTop: 8,
+            marginBottom: 8,
+            padding: 12,
+            borderRadius: 14,
+            backgroundColor: "#1E1F22",
+            borderWidth: 1,
+            borderColor: "#35373C",
+          },
+        },
+        React.createElement(
+          View,
+          {
+            style: {
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              marginBottom: 10,
+            },
+          },
+          React.createElement(
+            Text,
+            {
+              style: {
+                color: "#DBDEE1",
+                fontSize: 12.5,
+                fontWeight: "600",
+              },
+            },
+            busy ? "🌐 正在翻譯中..." : headerText
+          ),
+          cached
+            ? React.createElement(
+                Pressable,
+                {
+                  onPress: function () {
+                    doTranslate(currentView === "original" ? "bilingual" : currentView, true);
+                  },
+                  style: {
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: 8,
+                    backgroundColor: "#2B2D31",
+                  },
+                },
+                React.createElement(
+                  Text,
+                  { style: { color: "#949BA4", fontSize: 11.5, fontWeight: "600" } },
+                  "↻ 重譯"
+                )
+              )
+            : null
+        ),
+        cached
+          ? React.createElement(
+              View,
+              {
+                style: {
+                  flexDirection: "row",
+                  backgroundColor: "#2B2D31",
+                  borderRadius: 12,
+                  padding: 3,
+                },
+              },
+              makeSegBtn("原文", currentView === "original", function () {
+                switchView("original");
+              }),
+              makeSegBtn("雙語對照", currentView === "bilingual", function () {
+                switchView("bilingual");
+              }),
+              makeSegBtn("僅譯文", currentView === "translated", function () {
+                switchView("translated");
+              })
+            )
+          : React.createElement(
+              View,
+              { style: { flexDirection: "row" } },
+              React.createElement(
+                Pressable,
+                {
+                  onPress: function () {
+                    doTranslate("bilingual", false);
+                  },
+                  style: {
+                    flex: 1,
+                    paddingVertical: 9,
+                    borderRadius: 10,
+                    backgroundColor: "#5865F2",
+                    alignItems: "center",
+                    marginRight: 8,
+                  },
+                },
+                React.createElement(
+                  Text,
+                  { style: { color: "#FFFFFF", fontSize: 13, fontWeight: "700" } },
+                  busy ? "翻譯中..." : "雙語對照翻譯"
+                )
+              ),
+              React.createElement(
+                Pressable,
+                {
+                  onPress: function () {
+                    doTranslate("translated", false);
+                  },
+                  style: {
+                    flex: 1,
+                    paddingVertical: 9,
+                    borderRadius: 10,
+                    backgroundColor: "#2B2D31",
+                    alignItems: "center",
+                  },
+                },
+                React.createElement(
+                  Text,
+                  { style: { color: "#DBDEE1", fontSize: 13, fontWeight: "600" } },
+                  "替換原文翻譯"
+                )
+              )
+            )
+      );
+    };
+  }
+
+  function injectTranslateBarIntoTree(React, tree, barElement, depth) {
+    if (!tree || typeof tree !== "object" || depth > 8) return tree;
+    try {
+      var props = tree.props;
+      if (props && props.children) {
+        var typeName =
+          (typeof tree.type === "function" && (tree.type.displayName || tree.type.name)) ||
+          (typeof tree.type === "object" && tree.type && (tree.type.displayName || (tree.type.render && tree.type.render.name))) ||
+          "";
+        // Target the ActionSheet scroll/content container so our bar scrolls cleanly with the sheet
+        if (
+          typeName.indexOf("ScrollView") !== -1 ||
+          typeName.indexOf("ActionSheet") !== -1 ||
+          (Array.isArray(props.children) && props.children.length >= 2 && depth >= 1)
+        ) {
+          var newChildren = Array.isArray(props.children)
+            ? [barElement].concat(props.children)
+            : [barElement, props.children];
+          return React.cloneElement(tree, null, newChildren);
+        }
+        if (Array.isArray(props.children)) {
+          for (var i = 0; i < props.children.length; i++) {
+            var ch = props.children[i];
+            if (ch && typeof ch === "object" && ch.props) {
+              var patchedChild = injectTranslateBarIntoTree(React, ch, barElement, depth + 1);
+              if (patchedChild !== ch) {
+                var arr = props.children.slice();
+                arr[i] = patchedChild;
+                return React.cloneElement(tree, null, arr);
+              }
+            }
+          }
+        } else if (typeof props.children === "object") {
+          var singlePatched = injectTranslateBarIntoTree(React, props.children, barElement, depth + 1);
+          if (singlePatched !== props.children) {
+            return React.cloneElement(tree, null, singlePatched);
+          }
+        }
+      }
+    } catch (_) {}
+    return tree;
+  }
+
+  function setupMessageActionSheetHook() {
+    if (patched.actionSheet) return;
+    var ActionSheet = findByProps("openLazy", "hideActionSheet") || findByProps("open", "hideActionSheet");
+    var React = findByProps("createElement", "useState", "useEffect");
+    var RN = findByProps("View", "Text", "StyleSheet");
+    if (!ActionSheet || !React || !RN) return;
+
+    function wrapSheetComponent(OrigComp, sheetProps) {
+      var msg = sheetProps && sheetProps.message;
+      var ch = sheetProps && sheetProps.channel;
+      if (!msg || !msg.id || typeof msg.content !== "string" || !msg.content.trim()) {
+        return OrigComp;
+      }
+      var BarComp = createTranslateSheetBar(React, RN, msg, ch, function () {
+        if (typeof ActionSheet.hideActionSheet === "function") {
+          ActionSheet.hideActionSheet();
+        }
+      });
+      return function DcModMessageSheetWrapper(innerProps) {
+        var rendered =
+          typeof OrigComp === "function"
+            ? OrigComp(innerProps)
+            : React.createElement(OrigComp, innerProps);
+        try {
+          var barEl = React.createElement(BarComp, { key: "__dc_mod_translate_bar__" });
+          var injected = injectTranslateBarIntoTree(React, rendered, barEl, 0);
+          if (injected !== rendered) return injected;
+          return React.createElement(React.Fragment, null, barEl, rendered);
+        } catch (e) {
+          warn("DcModMessageSheetWrapper err: " + e);
+          return rendered;
+        }
+      };
     }
+
+    if (typeof ActionSheet.openLazy === "function") {
+      var origOpenLazy = ActionSheet.openLazy;
+      ActionSheet.openLazy = function (componentPromise, key, props) {
+        try {
+          log("ActionSheet.openLazy key=" + key + " propsKeys=" + (props ? Object.keys(props).join(",") : "null"));
+          var isMsgSheet =
+            CFG.translateEnabled &&
+            (key === "MessageLongPressActionSheet" ||
+              (props && props.message && props.message.id && typeof props.message.content === "string"));
+          if (isMsgSheet && componentPromise && typeof componentPromise.then === "function") {
+            var wrappedPromise = componentPromise.then(function (mod) {
+              try {
+                if (mod && typeof mod.default === "function") {
+                  return Object.assign({}, mod, { default: wrapSheetComponent(mod.default, props) });
+                }
+                if (typeof mod === "function") {
+                  return wrapSheetComponent(mod, props);
+                }
+              } catch (e) {
+                warn("openLazy wrap err: " + e);
+              }
+              return mod;
+            });
+            return origOpenLazy.call(this, wrappedPromise, key, props);
+          }
+        } catch (e) {
+          warn("ActionSheet.openLazy hook err: " + e);
+        }
+        return origOpenLazy.apply(this, arguments);
+      };
+    }
+
+    if (typeof ActionSheet.open === "function") {
+      var origOpen = ActionSheet.open;
+      ActionSheet.open = function (key, component, props) {
+        try {
+          log("ActionSheet.open key=" + key + " propsKeys=" + (props ? Object.keys(props).join(",") : "null"));
+          var isMsgSheet =
+            CFG.translateEnabled &&
+            (key === "MessageLongPressActionSheet" ||
+              (props && props.message && props.message.id && typeof props.message.content === "string"));
+          if (isMsgSheet && typeof component === "function") {
+            return origOpen.call(this, key, wrapSheetComponent(component, props), props);
+          }
+        } catch (_) {}
+        return origOpen.apply(this, arguments);
+      };
+    }
+
+    patched.actionSheet = true;
+    log("Patched ActionSheet for Message Translation");
+    nativeLog("Patched ActionSheet for Message Translation");
   }
 
   // 4B. Compact Collapse Button (placed in existing section-separator to avoid Y-offset drift!)
@@ -1474,23 +2480,34 @@
             }
           } catch (_) {}
 
+          // Ensure module 18628 is loaded if available
+          try {
+            var r = globalThis.__r;
+            if (typeof r === "function") r(18628);
+          } catch (_) {}
+
           var navGuildMod = findByDisplayNameOrFnName("transitionGuildsBarToGuildOrOpenSelectedChannel");
-          var transToProp = findByProps("transitionTo", "replaceWith");
+          var navUtils = findByProps("transitionTo", "transitionToGuild") || findByProps("transitionTo", "replaceWith");
           var selGuildProp = findByProps("selectGuild");
+          var RNNav = findByProps("View", "Text", "Linking");
+          var LinkingNav = RNNav && RNNav.Linking;
 
           setTimeout(function () {
             try {
-              // 1. Discord 359.24's exact GuildsBar server tap handler (module 18628)!
+              var navigated = false;
+              // 1. Official NavigationUtils.transitionTo (works from ANY screen including DMs/Profile!)
+              if (navUtils && typeof navUtils.transitionTo === "function") {
+                navUtils.transitionTo("/channels/" + sGid + (chanId ? "/" + chanId : ""));
+                navigated = true;
+              }
+              // 2. Discord 359.24's GuildsBar server tap handler (module 18628)
               if (navGuildMod && typeof navGuildMod.exports[navGuildMod.key] === "function") {
                 navGuildMod.exports[navGuildMod.key](sGid);
-                return;
+                navigated = true;
               }
-              if (transToProp && typeof transToProp.transitionTo === "function") {
-                transToProp.transitionTo("/channels/" + sGid + (chanId ? "/" + chanId : ""));
-                return;
-              }
-              if (selGuildProp && typeof selGuildProp.selectGuild === "function") {
+              if (!navigated && selGuildProp && typeof selGuildProp.selectGuild === "function") {
                 selGuildProp.selectGuild(sGid);
+                navigated = true;
               }
               if (FluxDisp && typeof FluxDisp.dispatch === "function") {
                 FluxDisp.dispatch({
@@ -1499,10 +2516,13 @@
                   channelId: chanId || null,
                 });
               }
+              if (!navigated && LinkingNav && typeof LinkingNav.openURL === "function") {
+                LinkingNav.openURL("discord://-/channels/" + sGid + (chanId ? "/" + chanId : "")).catch(function () {});
+              }
             } catch (e) {
               warn("navigateToGuildById invoke error: " + e);
             }
-          }, 150);
+          }, 180);
         } catch (e) {
           warn("navigateToGuildById error: " + e);
         }
@@ -1511,31 +2531,55 @@
       function jumpToGuildMessage(gid, channelId, messageId) {
         if (!channelId) return;
         try {
+          var sGid = gid ? String(gid) : "@me";
+          var sCh = String(channelId);
+          var sMsg = messageId ? String(messageId) : null;
           hideDiscordSheets();
-          var jumpMod = findByProps("jumpToMessage");
-          var transGuildProp = findByProps("transitionToGuild");
-          var transChanMod = findByDisplayNameOrFnName("transitionToChannel");
+
+          var navUtils = findByProps("transitionTo", "transitionToGuild") || findByProps("transitionTo", "replaceWith");
+          var jumpMod = findByProps("jumpToMessage", "fetchMessages") || findByProps("jumpToMessage");
+          var RNNav = findByProps("View", "Text", "Linking");
+          var LinkingNav = RNNav && RNNav.Linking;
+
           setTimeout(function () {
             try {
-              if (jumpMod && typeof jumpMod.jumpToMessage === "function") {
-                jumpMod.jumpToMessage({
-                  channelId: String(channelId),
-                  messageId: messageId ? String(messageId) : undefined,
-                  flash: true,
+              var path = "/channels/" + sGid + "/" + sCh + (sMsg ? "/" + sMsg : "");
+              var navigated = false;
+              if (navUtils && typeof navUtils.transitionTo === "function") {
+                navUtils.transitionTo(path);
+                navigated = true;
+              } else if (navUtils && typeof navUtils.transitionToGuild === "function") {
+                navUtils.transitionToGuild(sGid, sCh, sMsg || undefined);
+                navigated = true;
+              }
+              if (FluxDisp && typeof FluxDisp.dispatch === "function") {
+                FluxDisp.dispatch({
+                  type: "CHANNEL_SELECT",
+                  guildId: sGid === "@me" ? null : sGid,
+                  channelId: sCh,
+                  messageId: sMsg || undefined,
                 });
-                return;
               }
-              if (transGuildProp && typeof transGuildProp.transitionToGuild === "function") {
-                transGuildProp.transitionToGuild(String(gid), String(channelId), messageId ? String(messageId) : undefined);
-                return;
+              if (jumpMod && typeof jumpMod.jumpToMessage === "function" && sMsg) {
+                setTimeout(function () {
+                  try {
+                    jumpMod.jumpToMessage({
+                      channelId: sCh,
+                      messageId: sMsg,
+                      flash: true,
+                      jumpType: "ANIMATED",
+                    });
+                  } catch (_) {}
+                }, 220);
+                navigated = true;
               }
-              if (transChanMod && typeof transChanMod.exports[transChanMod.key] === "function") {
-                transChanMod.exports[transChanMod.key](String(channelId));
+              if (!navigated && LinkingNav && typeof LinkingNav.openURL === "function") {
+                LinkingNav.openURL("discord://-" + path).catch(function () {});
               }
             } catch (e) {
               warn("jumpToGuildMessage invoke error: " + e);
             }
-          }, 120);
+          }, 180);
         } catch (e) {
           warn("jumpToGuildMessage error: " + e);
         }
@@ -1739,11 +2783,14 @@
                 }
               }
             } catch (_) {}
-            // 2. Local scan cache (per active account)
+            // 2. Local scan cache (per active account, strictly filtered to guilds the CURRENT account is actually in!)
             var ce = getLocalGuildsCacheForActiveAccount()[String(uid)];
             if (ce && Array.isArray(ce.guilds)) {
               for (var j = 0; j < ce.guilds.length; j++) {
-                addG(ce.guilds[j] && ce.guilds[j].id);
+                var cgid = ce.guilds[j] && ce.guilds[j].id;
+                if (cgid && GuildStore && typeof GuildStore.getGuild === "function" && GuildStore.getGuild(String(cgid))) {
+                  addG(cgid);
+                }
               }
             }
             // 3. Cached GuildMemberStore hits
@@ -2328,6 +3375,7 @@
 
         function DcModMutualsEntry(entryProps) {
           var uid = entryProps.uid;
+          var activeUid = getActiveUserId();
           var originallyHidden = !!entryProps.originallyHidden;
           var hideDefaultButton = !!entryProps.hideDefaultButton;
 
@@ -2365,7 +3413,7 @@
                   });
               }
             },
-            [uid, originallyHidden]
+            [uid, activeUid, originallyHidden]
           );
 
           var openState = React.useState(false);
@@ -2385,16 +3433,56 @@
           var data = dataState[0];
           var setData = dataState[1];
 
-          var scanState = React.useState({
-            scanning: false,
-            done: false,
-            scanned: 0,
-            total: 0,
-            found: 0,
-            cachedAt: 0,
+          var scanState = React.useState(function () {
+            var ce = getLocalGuildsCacheForActiveAccount()[String(uid)] || null;
+            if (ce && Array.isArray(ce.guilds)) {
+              return {
+                scanning: false,
+                done: true,
+                scanned: ce.total || 0,
+                total: ce.total || 0,
+                found: ce.guilds.length,
+                cachedAt: ce.ts || 0,
+              };
+            }
+            return {
+              scanning: false,
+              done: false,
+              scanned: 0,
+              total: 0,
+              found: 0,
+              cachedAt: 0,
+            };
           });
           var scan = scanState[0];
           var setScan = scanState[1];
+
+          React.useEffect(
+            function () {
+              var ce = getLocalGuildsCacheForActiveAccount()[String(uid)] || null;
+              if (ce && Array.isArray(ce.guilds)) {
+                setScan({
+                  scanning: false,
+                  done: true,
+                  scanned: ce.total || 0,
+                  total: ce.total || 0,
+                  found: ce.guilds.length,
+                  cachedAt: ce.ts || 0,
+                });
+              } else {
+                setScan({
+                  scanning: false,
+                  done: false,
+                  scanned: 0,
+                  total: 0,
+                  found: 0,
+                  cachedAt: 0,
+                });
+              }
+              setData({ loading: false, friends: [], guilds: [], error: null });
+            },
+            [uid, activeUid]
+          );
 
           var loadMutuals = function (initialTab) {
             if (initialTab) setActiveTab(initialTab);
@@ -2481,14 +3569,19 @@
                     iconUrl: getGuildIconUrl(gObj),
                   };
                 });
-                // Merge cached local scan results (per active account) so we don't lose them when API returns []
+                // Merge cached local scan results (per active account, filtered to guilds currently joined by this account)
                 var ce = getLocalGuildsCacheForActiveAccount()[String(uid)];
                 if (ce && Array.isArray(ce.guilds) && ce.guilds.length > 0) {
                   var seenGids = Object.create(null);
                   for (var gi = 0; gi < guilds.length; gi++) seenGids[guilds[gi].id] = true;
                   for (var ci = 0; ci < ce.guilds.length; ci++) {
                     var cgItem = ce.guilds[ci];
-                    if (cgItem && cgItem.id && !seenGids[cgItem.id]) {
+                    if (
+                      cgItem &&
+                      cgItem.id &&
+                      !seenGids[cgItem.id] &&
+                      (!GuildStore || typeof GuildStore.getGuild !== "function" || GuildStore.getGuild(String(cgItem.id)))
+                    ) {
                       seenGids[cgItem.id] = true;
                       guilds.push(cgItem);
                     }
@@ -2524,11 +3617,8 @@
                 return;
               }
 
+              // Start completely fresh on rescan so guilds left or from another account NEVER mix in!
               var foundMap = Object.create(null);
-              // Keep any already listed guilds
-              for (var ei = 0; ei < data.guilds.length; ei++) {
-                foundMap[data.guilds[ei].id] = data.guilds[ei];
-              }
 
               var addFoundGuild = function (gid, memberObj) {
                 var gObj = allGuildsMap[gid] || (GuildStore.getGuild ? GuildStore.getGuild(gid) : null);
@@ -2735,7 +3825,42 @@
                     "›"
                   )
                 )
-              : null,
+              : React.createElement(
+                  Pressable,
+                  {
+                    onPress: function () {
+                      loadMutuals("guilds");
+                    },
+                    style: function (ps) {
+                      return {
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        backgroundColor: "rgba(240, 178, 50, 0.10)",
+                        borderWidth: 1,
+                        borderColor: "rgba(240, 178, 50, 0.35)",
+                        borderRadius: 12,
+                        paddingVertical: 10,
+                        paddingHorizontal: 14,
+                        marginHorizontal: 16,
+                        marginVertical: 4,
+                        opacity: ps && ps.pressed ? 0.7 : 1,
+                      };
+                    },
+                  },
+                  React.createElement(
+                    Text,
+                    { style: { color: "#F0B232", fontSize: 13.5, fontWeight: "600" } },
+                    scan.cachedAt
+                      ? "🔍 本地共同服務器（已紀錄 " + scan.found + " 個）"
+                      : "🔍 本地確認共同服務器"
+                  ),
+                  React.createElement(
+                    Text,
+                    { style: { color: "#F0B232", fontSize: 15, fontWeight: "600" } },
+                    "›"
+                  )
+                ),
             Modal
               ? React.createElement(
                   Modal,
@@ -3066,18 +4191,18 @@
                 pubBtn
               );
             }
-            // Native mutuals card rendered: still mount precision block check banner (only displays if Signal 1 triggers!)
+            // Native mutuals card rendered: mount precision block check banner + direct Local Mutual Guilds button
             return React.createElement(
               View,
               null,
-              CFG.blockedWarn
+              rendered,
+              CFG.forceMutuals || CFG.blockedWarn
                 ? React.createElement(DcModMutualsEntry, {
                     uid: uid,
                     originallyHidden: false,
                     hideDefaultButton: true,
                   })
                 : null,
-              rendered,
               pubBtn
             );
           } catch (e) {
@@ -3403,8 +4528,34 @@
             accountState.accounts = arr.filter(function (a) {
               return a && a.token;
             });
-            saveAccountsLocal();
+            // Do NOT call saveAccountsLocal() here (MainHook already persisted to disk);
+            // calling persistAllToNativeFile() would bounce SYNC_FROM_DISCORD back!
             notifyAccountsChanged();
+          }
+        } catch (_) {}
+      }
+      if (data.translateConfigJson) {
+        try {
+          var tc = JSON.parse(data.translateConfigJson);
+          if (tc && typeof tc === "object") {
+            if (typeof tc.translateEnabled === "boolean") CFG.translateEnabled = tc.translateEnabled;
+            if (typeof tc.translateMode === "string" && tc.translateMode) CFG.translateMode = tc.translateMode;
+            if (typeof tc.translateTargetLang === "string" && tc.translateTargetLang) {
+              CFG.translateTargetLang = tc.translateTargetLang;
+            }
+            if (typeof tc.translateProvider === "string" && tc.translateProvider) {
+              CFG.translateProvider = tc.translateProvider;
+            }
+            nativeLog(
+              "Live-updated translate config: enabled=" +
+                CFG.translateEnabled +
+                " mode=" +
+                CFG.translateMode +
+                " lang=" +
+                CFG.translateTargetLang +
+                " provider=" +
+                CFG.translateProvider
+            );
           }
         } catch (_) {}
       }
@@ -4229,6 +5380,7 @@
       loadAccountsLocal();
       loadLocalGuildsCache();
       setupAntiRecall();
+      setupMessageActionSheetHook();
       setupGuildLongPressMenu();
       setupGuildsBarHook();
       setupForceMutuals();
@@ -4239,6 +5391,7 @@
 
     var allDone =
       (!CFG.antiRecall || (patched.fluxDispatcher && patched.rowManager)) &&
+      (!CFG.translateEnabled || (patched.rowManager && patched.actionSheet)) &&
       (!CFG.pinCollapse || (patched.guildMenu && patched.guildsBar && patched.sortedGuildStore)) &&
       (!CFG.forceMutuals || (patched.forceMutuals && patched.mutualsComp)) &&
       patched.accountSwitcher;
